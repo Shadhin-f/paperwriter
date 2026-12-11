@@ -133,6 +133,7 @@ browser) or connect PaperWriter running on your own computer. See [Collaborators
 | | |
 | :-: | --- |
 | 🤖 | **Edits you can review.** Chat with Claude, ChatGPT, Gemini or a local model. It edits your paper with diffs you can apply or revert, and fixes compile errors on request. |
+| 🗂️ | **Works across the whole project.** The AI reads every text file in the project tree (sections, `.bib`, `.sty`, files in any folder) and any PDF you mention, such as a journal template. It can edit or create files in any folder; each change shows which file it touches. |
 | 🔌 | **Use the AI you already have.** Claude Code with your subscription, API keys, OpenRouter, Ollama, LM Studio and other OpenAI-compatible servers. |
 | 🔑 | **Bring your own AI.** Collaborators can use the host's AI, their own API key (sent straight from their browser to the provider), or the AI on their own computer. Their keys never reach the host. |
 

@@ -2020,10 +2020,12 @@ function editCard(m, s, i) {
     : st === 'failed' ? `<button data-act="apply" data-msg="${m.id}" data-i="${i}">Retry</button>`
     : st === 'writing' || st === 'shared' ? ''
     : `<button data-act="apply" data-msg="${m.id}" data-i="${i}">Apply</button>`;
+  const target = s.file || m.file || '';
+  const isNew = !s.search.trim() && target && !fileExists(target) && st !== 'applied';
   const diff = lineDiff(s.search, s.replace)
     .map((o) => `<div class="${o.k}">${esc(o.t) || ' '}</div>`)
     .join('');
-  return `<div class="card ${st === 'writing' ? 'pending' : st}"><div class="card-head">${icon('pencil')}<span>Edit</span><span class="tag">${esc(m.file || '')}</span><span class="spacer"></span>${label ? `<span class="state">${label}</span>` : ''}${btn}</div><div class="diff">${diff}</div></div>`;
+  return `<div class="card ${st === 'writing' ? 'pending' : st}"><div class="card-head">${icon('pencil')}<span>${isNew || m.created?.[i] ? 'New file' : 'Edit'}</span><span class="tag" title="${esc(target)}">${esc(target)}</span><span class="spacer"></span>${label ? `<span class="state">${label}</span>` : ''}${btn}</div><div class="diff">${diff}</div></div>`;
 }
 
 function codeCard(m, s, i) {
@@ -2031,11 +2033,14 @@ function codeCard(m, s, i) {
   const full = tex && isFullDoc(s.code);
   const st = m.code?.[i];
   const btns = [`<button data-act="copy" data-msg="${m.id}" data-i="${i}">Copy</button>`];
-  if (tex && s.complete && !m.other) {
+  if (s.file && s.complete && !m.other) {
+    const exists = fileExists(s.file) && !m.createdCode?.[i];
+    btns.push(st === 'replaced' ? `<button data-act="undo-replace" data-msg="${m.id}" data-i="${i}">Revert</button>` : `<button data-act="replace-file" data-msg="${m.id}" data-i="${i}">${exists ? 'Replace file' : 'Create file'}</button>`);
+  } else if (tex && s.complete && !m.other) {
     if (full) btns.push(st === 'replaced' ? `<button data-act="undo-replace" data-msg="${m.id}" data-i="${i}">Revert</button>` : `<button data-act="replace-file" data-msg="${m.id}" data-i="${i}">Replace file</button>`);
     else btns.push(`<button data-act="insert" data-msg="${m.id}" data-i="${i}">Insert</button>`);
   }
-  return `<div class="card ${st === 'replaced' ? 'applied' : ''}"><div class="card-head">${icon('code')}<span>${esc(s.lang || 'code')}</span>${full ? '<span class="tag">full document</span>' : ''}<span class="spacer"></span>${st === 'replaced' ? '<span class="state">Applied</span>' : ''}${btns.join('')}</div><pre class="code">${esc(s.code)}</pre></div>`;
+  return `<div class="card ${st === 'replaced' ? 'applied' : ''}"><div class="card-head">${icon('code')}<span>${esc(s.lang || 'code')}</span>${s.file ? `<span class="tag" title="${esc(s.file)}">${esc(s.file)}</span>` : full ? '<span class="tag">full document</span>' : ''}<span class="spacer"></span>${st === 'replaced' ? '<span class="state">Applied</span>' : ''}${btns.join('')}</div><pre class="code">${esc(s.code)}</pre></div>`;
 }
 
 let renderQueued = new Set();
@@ -2096,6 +2101,7 @@ async function send(text) {
     files: state.files.map((f) => f.path),
     main: state.meta.main,
     errors: state.useErrors ? state.errors : [],
+    ...(await projectContext(text)),
   };
   const ctrl = new AbortController();
   state.streaming = { ctrl, msg };
@@ -2149,11 +2155,149 @@ function shareExchange(project, u, m) {
   }).catch((e) => toast(`Couldn’t share this chat with the others: ${e.message}`, 'err'));
 }
 
+/* ───────── the whole project, for the AI ───────── */
+
+// About 40k tokens of other files per message; files you mention by name always come first.
+const CONTEXT_BUDGET = 160000;
+const PDF_TEXT_MAX = 40000;
+
+/** Text of a PDF in the project (for templates and guidelines the user mentions). */
+async function pdfText(url, max = PDF_TEXT_MAX) {
+  const doc = await pdfjs.getDocument({ url, isEvalSupported: false }).promise;
+  let out = '';
+  try {
+    for (let n = 1; n <= doc.numPages && out.length < max; n++) {
+      const tc = await (await doc.getPage(n)).getTextContent();
+      out += tc.items.map((it) => it.str + (it.hasEOL ? '\n' : ' ')).join('') + '\n\n';
+    }
+  } finally {
+    doc.loadingTask?.destroy();
+  }
+  return out.length > max ? `${out.slice(0, max)}\n[…the rest of this PDF was left out]` : out;
+}
+
+/**
+ * Every text file in the project (not only the open one), the full file tree, and the text of any
+ * PDF the request mentions. Files the request names, the main file and files it \input/\includes
+ * come first; past the budget, the rest are listed as not included.
+ */
+async function projectContext(prompt) {
+  const ws = state.ws;
+  if (!ws) return {};
+  const ask = String(prompt || '').toLowerCase();
+  const named = (p) => ask.includes(p.toLowerCase()) || ask.includes(baseName(p).toLowerCase()) || ask.includes(baseName(p).replace(/\.[^.]+$/, '').toLowerCase() + '.');
+  const main = state.meta.main;
+  const refs = new Set();
+  for (const src of [state.file ? cm.getValue() : '', ws.text(main)?.toString() || '']) {
+    for (const m of src.matchAll(/\\(?:input|include|subfile|bibliography|addbibresource|usepackage|documentclass|includegraphics)\*?(?:\[[^\]]*\])?\{([^}]+)\}/g)) {
+      for (const r of m[1].split(',')) refs.add(r.trim().replace(/^\.\//, '').replace(/\.[^./]+$/, ''));
+    }
+  }
+  const referenced = (p) => refs.has(p.replace(/\.[^./]+$/, '')) || refs.has(baseName(p).replace(/\.[^./]+$/, ''));
+  const rank = (p) => (named(p) ? 0 : p === main ? 1 : referenced(p) ? 2 : /\.tex$/i.test(p) ? 3 : /\.bib$/i.test(p) ? 4 : /\.(sty|cls)$/i.test(p) ? 5 : 6);
+  const texts = state.files
+    .filter((f) => f.kind === 'text' && f.path !== state.file)
+    .map((f) => ({ path: f.path, content: ws.text(f.path)?.toString() ?? '' }))
+    .sort((a, b) => rank(a.path) - rank(b.path) || a.content.length - b.content.length);
+  const projectFiles = [];
+  const omitted = [];
+  let used = 0;
+  for (const f of texts) {
+    if (used + f.content.length > CONTEXT_BUDGET && !(named(f.path) && used + f.content.length < CONTEXT_BUDGET * 2)) {
+      omitted.push(`${f.path} (${fmtSize(f.content.length)})`);
+      continue;
+    }
+    projectFiles.push(f);
+    used += f.content.length;
+  }
+  // PDFs: the ones named in the request; or all of them (up to three) when the request just says "pdf".
+  const pdfs = state.files.filter((f) => /\.pdf$/i.test(f.path));
+  const wanted = pdfs.filter((f) => named(f.path) || (/\bpdf\b/.test(ask) && pdfs.length <= 3));
+  for (const f of wanted) {
+    try {
+      projectFiles.push({ path: f.path, note: 'text extracted from the PDF', content: await pdfText(ws.fileUrl(f.path)) });
+    } catch {
+      omitted.push(`${f.path} (couldn’t read this PDF)`);
+    }
+  }
+  const tree = [...state.folders.map((d) => `${d}/`), ...state.files.map((f) => `${f.path}${f.kind === 'text' ? '' : ` (${f.kind}, ${fmtSize(f.size)})`}`)].sort(sortNames);
+  return { projectFiles, omitted, tree };
+}
+
+/* ───────── applying the AI's changes to any file ───────── */
+
+const fileExists = (path) => !!state.ws?.files.has(path);
+
+/**
+ * Replace `search` with `replace` in a project file. The open file goes through the editor
+ * (so it flashes and Ctrl+Z works); other files change directly in the shared document.
+ * Returns 'created', true, or false when the text wasn't found.
+ */
+async function editFile(path, search, replace, marks) {
+  if (!fileExists(path)) {
+    if (search.trim()) return false;
+    await state.ws.createText(path, replace);
+    await waitFor(() => state.ws.text(path));
+    return 'created';
+  }
+  if (path === state.file) {
+    const text = cm.getValue();
+    let loc = locate(text, search);
+    if (!loc && !search.trim() && !text.trim()) loc = [0, text.length];
+    if (!loc) return false;
+    const from = cm.posFromIndex(loc[0]);
+    cm.replaceRange(replace, from, cm.posFromIndex(loc[1]), '+ai');
+    marks?.push(cm.markText(from, cm.posFromIndex(loc[0] + replace.length), { className: 'ai-flash' }));
+    return true;
+  }
+  const yt = state.ws.text(path);
+  if (!yt) return false;
+  const text = yt.toString();
+  let loc = locate(text, search);
+  if (!loc && !search.trim() && !text.trim()) loc = [0, text.length];
+  if (!loc) return false;
+  yt.doc.transact(() => {
+    yt.delete(loc[0], loc[1] - loc[0]);
+    yt.insert(loc[0], replace);
+  });
+  return true;
+}
+
+/** The whole contents of a project file (the editor's copy for the open one). */
+function fileText(path) {
+  if (path === state.file) return cm.getValue();
+  return state.ws?.text(path)?.toString() ?? null;
+}
+
+/** Overwrite a whole file, creating it (and its folders) if needed. */
+async function writeFile(path, content) {
+  if (!fileExists(path)) {
+    await state.ws.createText(path, content);
+    await waitFor(() => state.ws.text(path));
+    return 'created';
+  }
+  if (path === state.file) cm.replaceRange(content, { line: 0, ch: 0 }, { line: cm.lastLine() }, '+ai');
+  else {
+    const yt = state.ws.text(path);
+    yt.doc.transact(() => {
+      yt.delete(0, yt.length);
+      yt.insert(0, content);
+    });
+  }
+  return true;
+}
+
 async function autoApply(msg) {
   const segs = parseReply(msg.content);
+  if (!canEdit()) return;
   const edits = segs.filter((s) => s.type === 'edit' && s.complete);
   if (edits.length) return applyEdits(msg, edits.map((_, i) => i));
   const codes = segs.filter((s) => s.type === 'code');
+  const named = codes.map((s, i) => (s.complete && s.file ? i : -1)).filter((i) => i >= 0);
+  if (named.length) {
+    for (const i of named) await replaceFile(msg, i);
+    return;
+  }
   const idx = codes.findIndex((s) => s.complete && /^(latex|tex|)$/i.test(s.lang) && isFullDoc(s.code));
   if (idx >= 0 && /\.tex$/.test(msg.file || '')) await replaceFile(msg, idx);
 }
@@ -2163,65 +2307,75 @@ async function ensureFile(path) {
 }
 
 async function applyEdits(msg, indices) {
-  await ensureFile(msg.file);
   const edits = parseReply(msg.content).filter((s) => s.type === 'edit');
   const marks = [];
-  let first = null;
+  const touched = new Set();
   let failed = 0;
-  cm.operation(() => {
-    for (const i of indices) {
-      const e = edits[i];
-      if (!e?.complete) continue;
-      const text = cm.getValue();
-      let loc = locate(text, e.search);
-      if (!loc && !e.search.trim() && !text.trim()) loc = [0, text.length];
-      if (!loc) {
-        msg.edits[i] = 'failed';
-        failed++;
-        continue;
-      }
-      const from = cm.posFromIndex(loc[0]);
-      cm.replaceRange(e.replace, from, cm.posFromIndex(loc[1]), '+ai');
-      const end = cm.posFromIndex(loc[0] + e.replace.length);
-      marks.push(cm.markText(from, end, { className: 'ai-flash' }));
-      first ??= from;
-      msg.edits[i] = 'applied';
+  msg.edits ??= [];
+  msg.created ??= {};
+  const before = state.file ? cm.getCursor() : null;
+  for (const i of indices) {
+    const e = edits[i];
+    if (!e?.complete) continue;
+    const path = e.file || msg.file || state.file;
+    let r = false;
+    try {
+      r = path ? await editFile(path, e.search, e.replace, marks) : false;
+    } catch (err) {
+      toast(err.message, 'err');
     }
-  });
-  if (first) {
-    cm.scrollIntoView(first, 120);
+    if (!r) {
+      msg.edits[i] = 'failed';
+      failed++;
+      continue;
+    }
+    if (r === 'created') msg.created[i] = true;
+    msg.edits[i] = 'applied';
+    touched.add(path);
+  }
+  if (marks.length) {
+    cm.scrollIntoView(marks[0].find()?.from || before, 120);
     if (isMobile() && $('#workspace').dataset.view === 'chat') toast('Edits applied — tap Code to see them', 'ok');
   }
   setTimeout(() => marks.forEach((mk) => mk.clear()), 1800);
+  const others = [...touched].filter((p) => p !== state.file);
+  if (others.length) toast(`Changed ${others.slice(0, 3).join(', ')}${others.length > 3 ? ` and ${others.length - 3} more` : ''}`, 'ok', 4000);
   if (failed) toast(`${failed} edit${failed > 1 ? 's' : ''} couldn't be matched — the text may have changed.`, 'err', 4500);
   queueRender(msg);
   saveChat();
 }
 
 async function revertEdit(msg, i, quiet = false) {
-  await ensureFile(msg.file);
   const e = parseReply(msg.content).filter((s) => s.type === 'edit')[i];
   if (!e) return false;
-  const text = cm.getValue();
-  const loc = e.replace.trim() ? locate(text, e.replace) : null;
-  if (!loc) {
+  const path = e.file || msg.file || state.file;
+  if (msg.created?.[i]) {
+    // The AI made this file: reverting removes it again.
+    if (fileExists(path)) await state.ws.remove(path);
+    msg.edits[i] = 'reverted';
+    return true;
+  }
+  const ok = e.replace.trim() && fileExists(path) ? await editFile(path, e.replace, e.search) : false;
+  if (!ok) {
     if (!quiet) toast("Couldn't find that change any more — try Ctrl+Z in the editor.", 'err');
     return false;
   }
-  cm.replaceRange(e.search, cm.posFromIndex(loc[0]), cm.posFromIndex(loc[1]), '+ai-revert');
   msg.edits[i] = 'reverted';
   return true;
 }
 
 async function replaceFile(msg, i) {
-  await ensureFile(msg.file);
-  const code = parseReply(msg.content).filter((s) => s.type === 'code')[i]?.code;
-  if (code == null) return;
+  const s = parseReply(msg.content).filter((x) => x.type === 'code')[i];
+  if (s?.code == null) return;
+  const path = s.file || msg.file || state.file;
+  if (!path) return;
   msg._prev ??= {};
-  msg._prev[i] = cm.getValue();
-  cm.replaceRange(code.endsWith('\n') ? code : code + '\n', { line: 0, ch: 0 }, { line: cm.lastLine() }, '+ai');
+  msg._prev[i] = fileText(path);
+  const r = await writeFile(path, s.code.endsWith('\n') ? s.code : s.code + '\n');
   msg.code ??= [];
   msg.code[i] = 'replaced';
+  if (r === 'created') (msg.createdCode ??= {})[i] = true;
+  if (path !== state.file) toast(`${r === 'created' ? 'Created' : 'Replaced'} ${path}`, 'ok');
   queueRender(msg);
   saveChat();
 }
@@ -2262,9 +2416,15 @@ $('#messages').addEventListener('click', async (e) => {
     }
   } else if (act === 'replace-file') await replaceFile(msg, i);
   else if (act === 'undo-replace') {
-    if (msg._prev?.[i] == null) return toast('Original not available any more — use Ctrl+Z in the editor.', 'err');
-    await ensureFile(msg.file);
-    cm.replaceRange(msg._prev[i], { line: 0, ch: 0 }, { line: cm.lastLine() }, '+ai-revert');
+    const s = parseReply(msg.content).filter((x) => x.type === 'code')[i];
+    const path = s?.file || msg.file;
+    if (msg.createdCode?.[i]) {
+      if (fileExists(path)) await state.ws.remove(path);
+      delete msg.createdCode[i];
+    } else {
+      if (msg._prev?.[i] == null) return toast('Original not available any more — use Ctrl+Z in the editor.', 'err');
+      await writeFile(path, msg._prev[i]);
+    }
     msg.code[i] = null;
     queueRender(msg);
     saveChat();

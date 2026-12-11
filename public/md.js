@@ -56,10 +56,18 @@ export function markdown(text) {
   return html.join('');
 }
 
-const RE_SEARCH = /^\s*<{5,9}\s*SEARCH\s*$/;
+// "<<<<<<< SEARCH" may be followed by the file it edits: "<<<<<<< SEARCH sections/intro.tex".
+const RE_SEARCH = /^\s*<{5,9}\s*SEARCH\b\s*(.*?)\s*$/;
 const RE_DIVIDER = /^\s*={5,9}\s*$/;
 const RE_REPLACE = /^\s*>{5,9}\s*REPLACE\s*$/;
-const RE_FENCE_OPEN = /^\s*```\s*([\w+-]*)\s*$/;
+// A fence may name a whole file: ```latex file=sections/intro.tex  (or file="name with spaces.tex")
+const RE_FENCE_OPEN = /^\s*```\s*([\w+-]*)\s*(?:file=(?:"([^"]+)"|(\S+)))?\s*$/;
+
+/** The project path named after SEARCH, without quotes or a "file=" prefix. */
+function pathFrom(raw) {
+  const p = String(raw || '').trim().replace(/^(file|path)\s*[=:]\s*/i, '').replace(/^["'`]|["'`]$/g, '').replace(/\\/g, '/').replace(/^\.?\//, '');
+  return p || null;
+}
 const RE_FENCE_CLOSE = /^\s*```\s*$/;
 
 /**
@@ -81,13 +89,14 @@ export function parseReply(text) {
     if (mode === 'md') {
       if (RE_SEARCH.test(line)) {
         flushMd();
-        cur = { type: 'edit', search: [], replace: [] };
+        cur = { type: 'edit', file: pathFrom(line.match(RE_SEARCH)[1]), search: [], replace: [] };
         mode = 'search';
       } else if (fenceWrapsEdits && RE_FENCE_CLOSE.test(line)) {
         fenceWrapsEdits = false;
       } else if (RE_FENCE_OPEN.test(line)) {
         flushMd();
-        cur = { type: 'code', lang: line.match(RE_FENCE_OPEN)[1] || '', lines: [] };
+        const m = line.match(RE_FENCE_OPEN);
+        cur = { type: 'code', lang: m[1] || '', file: m[2] || m[3] || null, lines: [] };
         mode = 'code';
       } else md.push(line);
     } else if (mode === 'search') {
@@ -103,23 +112,23 @@ export function parseReply(text) {
       if (RE_SEARCH.test(line) && !cur.lines.join('').trim()) {
         // Model wrapped its edit blocks in a code fence — unwrap it.
         fenceWrapsEdits = true;
-        cur = { type: 'edit', search: [], replace: [] };
+        cur = { type: 'edit', file: pathFrom(line.match(RE_SEARCH)[1]), search: [], replace: [] };
         mode = 'search';
       } else if (RE_FENCE_CLOSE.test(line)) {
-        segs.push({ type: 'code', lang: cur.lang, code: cur.lines.join('\n'), complete: true });
+        segs.push({ type: 'code', lang: cur.lang, file: cur.file, code: cur.lines.join('\n'), complete: true });
         cur = null;
         mode = 'md';
       } else cur.lines.push(line);
     }
   }
   if (mode === 'md') flushMd();
-  else if (mode === 'code') segs.push({ type: 'code', lang: cur.lang, code: cur.lines.join('\n'), complete: false });
+  else if (mode === 'code') segs.push({ type: 'code', lang: cur.lang, file: cur.file, code: cur.lines.join('\n'), complete: false });
   else segs.push(finishEdit(cur, false));
   return segs;
 }
 
 function finishEdit(cur, complete) {
-  return { type: 'edit', search: cur.search.join('\n'), replace: cur.replace.join('\n'), complete };
+  return { type: 'edit', file: cur.file, search: cur.search.join('\n'), replace: cur.replace.join('\n'), complete };
 }
 
 /** Find `search` in `doc`: exact first, then ignoring per-line indentation/trailing whitespace. */
